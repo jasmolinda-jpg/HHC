@@ -1,0 +1,1359 @@
+comfort-mate-hub/
+  server/
+    package.json
+    server.js
+    schema.sql
+    .env.example
+  client/
+    package.json
+    vite.config.js
+    index.html
+    src/
+      main.jsx
+      App.jsx
+      api.js
+      index.css
+      context/
+        AuthContext.jsx
+      components/
+        ProtectedRoute.jsx
+        AdminLayout.jsx
+      pages/
+        Login.jsx
+        admin/
+          AdminDashboard.jsx
+          AdminClientsList.jsx
+          AdminClientForm.jsx
+        caregiver/
+          CaregiverDashboard.jsx
+        client/
+          ClientDashboard.jsx
+{
+  "name": "comfort-mate-hub-server",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  },
+  "dependencies": {
+    "bcrypt": "^5.1.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.12.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
+# Copy this file to .env and fill in the values
+DATABASE_URL=postgres://username:password@localhost:5432/comfort_mate_hub
+JWT_SECRET=super_secret_jwt_key_change_me
+PORT=5000
+CREATE TABLE IF NOT EXISTS users (
+  id SERIAL PRIMARY KEY,
+  role VARCHAR(20) NOT NULL,  -- 'admin', 'caregiver', 'client'
+  first_name VARCHAR(50),
+  last_name VARCHAR(50),
+  email VARCHAR(100) UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clients (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id),
+  phone VARCHAR(20),
+  address TEXT,
+  status VARCHAR(20),
+  emergency_contact_name VARCHAR(100),
+  emergency_contact_phone VARCHAR(20)
+);
+
+CREATE TABLE IF NOT EXISTS caregivers (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id),
+  phone VARCHAR(20),
+  hire_date DATE,
+  pay_rate NUMERIC,
+  status VARCHAR(20),
+  certifications TEXT
+);
+
+CREATE TABLE IF NOT EXISTS shifts (
+  id SERIAL PRIMARY KEY,
+  client_id INTEGER REFERENCES clients(id),
+  caregiver_id INTEGER REFERENCES caregivers(id),
+  start_time TIMESTAMP,
+  end_time TIMESTAMP,
+  status VARCHAR(20),
+  notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS visit_notes (
+  id SERIAL PRIMARY KEY,
+  shift_id INTEGER REFERENCES shifts(id),
+  caregiver_id INTEGER REFERENCES caregivers(id),
+  client_id INTEGER REFERENCES clients(id),
+  notes TEXT,
+  tasks_completed TEXT,
+  created_at TIMESTAMP DEFAULT NOW()
+);
+const express = require("express");
+const cors = require("cors");
+const { Pool } = require("pg");
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcrypt");
+const dotenv = require("dotenv");
+
+dotenv.config();
+
+const app = express();
+app.use(cors({ origin: "http://localhost:5173", credentials: true }));
+app.use(express.json());
+
+const db = new Pool({
+  connectionString: process.env.DATABASE_URL,
+});
+
+// Helpers
+function createToken(user) {
+  return jwt.sign(
+    { id: user.id, role: user.role },
+    process.env.JWT_SECRET || "dev_secret",
+    { expiresIn: "24h" }
+  );
+}
+
+function auth(requiredRole = null) {
+  return (req, res, next) => {
+    const header = req.headers.authorization;
+    if (!header) return res.status(401).json({ error: "No token" });
+
+    const token = header.split(" ")[1];
+    try {
+      const decoded = jwt.verify(
+        token,
+        process.env.JWT_SECRET || "dev_secret"
+      );
+      if (requiredRole && decoded.role !== requiredRole) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      req.user = decoded;
+      next();
+    } catch (err) {
+      console.error(err);
+      return res.status(401).json({ error: "Invalid token" });
+    }
+  };
+}
+
+// ---------------- AUTH ----------------
+
+// Simple register (for seeding/testing)
+app.post("/register", async (req, res) => {
+  try {
+    const { first_name, last_name, email, password, role } = req.body;
+    const hash = await bcrypt.hash(password, 10);
+
+    const result = await db.query(
+      `INSERT INTO users (role, first_name, last_name, email, password_hash)
+       VALUES ($1,$2,$3,$4,$5)
+       RETURNING id, role, first_name, last_name, email`,
+      [role, first_name, last_name, email, hash]
+    );
+
+    res.json(result.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(400).json({ error: "Registration failed" });
+  }
+});
+
+// Login
+app.post("/login", async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    const result = await db.query("SELECT * FROM users WHERE email=$1", [
+      email,
+    ]);
+    const user = result.rows[0];
+    if (!user) return res.status(400).json({ error: "User not found" });
+
+    const match = await bcrypt.compare(password, user.password_hash);
+    if (!match) return res.status(400).json({ error: "Incorrect password" });
+
+    const token = createToken(user);
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        role: user.role,
+        first_name: user.first_name,
+        last_name: user.last_name,
+        email: user.email,
+      },
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Login failed" });
+  }
+});
+
+// Get current user
+app.get("/me", auth(), async (req, res) => {
+  try {
+    const result = await db.query(
+      "SELECT id, role, first_name, last_name, email FROM users WHERE id=$1",
+      [req.user.id]
+    );
+    res.json(result.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Failed to fetch user" });
+  }
+});
+
+// --------------- ADMIN: CLIENTS CRUD ---------------
+
+// List clients
+app.get("/admin/clients", auth("admin"), async (req, res) => {
+  try {
+    const result = await db.query(
+      "SELECT id, phone, address, status, emergency_contact_name, emergency_contact_phone, user_id FROM clients ORDER BY id DESC"
+    );
+
+    const clients = await Promise.all(
+      result.rows.map(async (c) => {
+        if (!c.user_id) return c;
+        const u = await db.query(
+          "SELECT first_name, last_name, email FROM users WHERE id=$1",
+          [c.user_id]
+        );
+        return { ...c, ...u.rows[0] };
+      })
+    );
+
+    res.json(clients);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Failed to load clients" });
+  }
+});
+
+// Get one client
+app.get("/admin/clients/:id", auth("admin"), async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await db.query("SELECT * FROM clients WHERE id=$1", [id]);
+    const client = result.rows[0];
+    if (!client) return res.status(404).json({ error: "Not found" });
+
+    if (client.user_id) {
+      const u = await db.query(
+        "SELECT first_name, last_name, email FROM users WHERE id=$1",
+        [client.user_id]
+      );
+      return res.json({ ...client, ...u.rows[0] });
+    }
+
+    res.json(client);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Failed to load client" });
+  }
+});
+
+// Create client
+app.post("/admin/clients", auth("admin"), async (req, res) => {
+  try {
+    const {
+      phone,
+      address,
+      status,
+      emergency_contact_name,
+      emergency_contact_phone,
+    } = req.body;
+
+    const result = await db.query(
+      `INSERT INTO clients (phone, address, status, emergency_contact_name, emergency_contact_phone)
+       VALUES ($1,$2,$3,$4,$5)
+       RETURNING *`,
+      [
+        phone || null,
+        address || null,
+        status || "Active",
+        emergency_contact_name || null,
+        emergency_contact_phone || null,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(400).json({ error: "Failed to create client" });
+  }
+});
+
+// Update client
+app.put("/admin/clients/:id", auth("admin"), async (req, res) => {
+  const { id } = req.params;
+  try {
+    const {
+      phone,
+      address,
+      status,
+      emergency_contact_name,
+      emergency_contact_phone,
+    } = req.body;
+
+    const result = await db.query(
+      `UPDATE clients SET
+        phone=$1,
+        address=$2,
+        status=$3,
+        emergency_contact_name=$4,
+        emergency_contact_phone=$5
+       WHERE id=$6
+       RETURNING *`,
+      [
+        phone || null,
+        address || null,
+        status || "Active",
+        emergency_contact_name || null,
+        emergency_contact_phone || null,
+        id,
+      ]
+    );
+
+    res.json(result.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(400).json({ error: "Failed to update client" });
+  }
+});
+
+// Delete client
+app.delete("/admin/clients/:id", auth("admin"), async (req, res) => {
+  const { id } = req.params;
+  try {
+    await db.query("DELETE FROM clients WHERE id=$1", [id]);
+    res.json({ success: true });
+  } catch (e) {
+    console.error(e);
+    res.status(400).json({ error: "Failed to delete client" });
+  }
+});
+
+// --------------- CAREGIVER & CLIENT BASIC ENDPOINTS ---------------
+
+// Caregiver: get assigned shifts (basic example)
+app.get("/caregiver/shifts", auth("caregiver"), async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT s.*
+       FROM shifts s
+       JOIN caregivers c ON s.caregiver_id = c.id
+       WHERE c.user_id=$1
+       ORDER BY s.start_time ASC`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Failed to load shifts" });
+  }
+});
+
+// Client: get schedule (basic example)
+app.get("/client/schedule", auth("client"), async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT s.*
+       FROM shifts s
+       JOIN clients c ON s.client_id = c.id
+       WHERE c.user_id=$1
+       ORDER BY s.start_time ASC`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Failed to load schedule" });
+  }
+});
+
+app.get("/", (req, res) => {
+  res.send("Comfort Mate Hub API is running.");
+});
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => {
+  console.log("Server running on port", PORT);
+});
+{
+  "name": "comfort-mate-hub-client",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.26.2"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "vite": "^5.4.0"
+  }
+}
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173
+  }
+});
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Comfort Mate Hub</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+table {
+  border-collapse: collapse;
+}
+import axios from "axios";
+
+const api = axios.create({
+  baseURL: "http://localhost:5000"
+});
+
+api.interceptors.request.use((config) => {
+  const token = localStorage.getItem("token");
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+export default api;
+import { createContext, useContext, useEffect, useState } from "react";
+import api from "../api";
+
+const AuthContext = createContext(null);
+
+export function AuthProvider({ children }) {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  // On mount, try to fetch current user
+  useEffect(() => {
+    async function fetchUser() {
+      const token = localStorage.getItem("token");
+      if (!token) {
+        setLoading(false);
+        return;
+      }
+      try {
+        const { data } = await api.get("/me");
+        setUser(data);
+      } catch {
+        localStorage.removeItem("token");
+      } finally {
+        setLoading(false);
+      }
+    }
+    fetchUser();
+  }, []);
+
+  function logout() {
+    localStorage.removeItem("token");
+    setUser(null);
+    window.location.href = "/";
+  }
+
+  return (
+    <AuthContext.Provider value={{ user, setUser, loading, logout }}>
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  return useContext(AuthContext);
+}
+import { Navigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+
+export default function ProtectedRoute({ children, role }) {
+  const { user, loading } = useAuth();
+
+  if (loading) return <div style={{ padding: 24 }}>Loading...</div>;
+
+  if (!user) return <Navigate to="/" replace />;
+
+  if (role && user.role !== role) return <Navigate to="/" replace />;
+
+  return children;
+}
+import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+
+const sidebarLinkStyle = (isActive) => ({
+  display: "block",
+  padding: "8px 12px",
+  borderRadius: 8,
+  fontSize: 14,
+  marginBottom: 4,
+  background: isActive ? "#0f766e" : "transparent",
+  color: isActive ? "#ffffff" : "#0f172a"
+});
+
+export default function AdminLayout() {
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+
+  const links = [
+    { to: "/admin", label: "Dashboard", end: true },
+    { to: "/admin/clients", label: "Clients" }
+    // add more later (caregivers, schedule, invoices, etc.)
+  ];
+
+  return (
+    <div style={{ minHeight: "100vh", display: "flex" }}>
+      {/* Sidebar */}
+      <aside
+        style={{
+          width: 240,
+          background: "#ffffff",
+          borderRight: "1px solid #e2e8f0",
+          padding: 16,
+          display: "flex",
+          flexDirection: "column"
+        }}
+      >
+        <div style={{ marginBottom: 24 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: "999px",
+                background: "#0f766e",
+                color: "#fff",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 14,
+                fontWeight: "bold"
+              }}
+            >
+              CM
+            </div>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                Comfort Mate Hub
+              </div>
+              <div
+                style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}
+              >
+                Admin
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <nav style={{ flex: 1 }}>
+          {links.map((link) => (
+            <NavLink
+              key={link.to}
+              to={link.to}
+              end={link.end}
+              style={({ isActive }) => sidebarLinkStyle(isActive)}
+            >
+              {link.label}
+            </NavLink>
+          ))}
+        </nav>
+
+        <div
+          style={{
+            borderTop: "1px solid #e2e8f0",
+            paddingTop: 8,
+            marginTop: 8,
+            fontSize: 11,
+            color: "#64748b"
+          }}
+        >
+          {user && (
+            <div style={{ marginBottom: 8 }}>
+              <div style={{ fontWeight: 600 }}>
+                {user.first_name} {user.last_name}
+              </div>
+              <div>{user.email}</div>
+            </div>
+          )}
+          <button
+            onClick={() => {
+              logout();
+              navigate("/");
+            }}
+            style={{
+              border: "none",
+              background: "transparent",
+              color: "#dc2626",
+              padding: 0,
+              cursor: "pointer"
+            }}
+          >
+            Log out
+          </button>
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main style={{ flex: 1, padding: 24 }}>{<Outlet />}</main>
+    </div>
+  );
+}
+import { useState } from "react";
+import api from "../api";
+import { useAuth } from "../context/AuthContext";
+
+export default function Login() {
+  const { setUser } = useAuth();
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    setError("");
+    try {
+      const { data } = await api.post("/login", { email, password });
+      localStorage.setItem("token", data.token);
+      setUser(data.user);
+
+      if (data.user.role === "admin") window.location.href = "/admin";
+      if (data.user.role === "caregiver") window.location.href = "/caregiver";
+      if (data.user.role === "client") window.location.href = "/client";
+    } catch (err) {
+      setError(err.response?.data?.error || "Login failed");
+    }
+  }
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "#e2e8f0",
+        padding: 16
+      }}
+    >
+      <div
+        style={{
+          background: "#ffffff",
+          borderRadius: 16,
+          padding: 24,
+          maxWidth: 400,
+          width: "100%",
+          boxShadow: "0 12px 30px rgba(15, 23, 42, 0.15)"
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div
+            style={{
+              width: 32,
+              height: 32,
+              borderRadius: "999px",
+              background: "#0f766e",
+              color: "#ffffff",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 14,
+              fontWeight: "bold"
+            }}
+          >
+            CM
+          </div>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 14 }}>
+              Comfort Mate Hub
+            </div>
+            <div style={{ fontSize: 11, color: "#64748b" }}>
+              Non-medical home care software
+            </div>
+          </div>
+        </div>
+
+        <h1 style={{ marginTop: 16, fontSize: 20, marginBottom: 4 }}>
+          Sign in
+        </h1>
+        <p style={{ fontSize: 12, color: "#64748b", marginBottom: 16 }}>
+          Use the email and password for your Comfort Mate Hub account.
+        </p>
+
+        {error && (
+          <div
+            style={{
+              background: "#fee2e2",
+              border: "1px solid #fecaca",
+              color: "#b91c1c",
+              fontSize: 12,
+              padding: "6px 10px",
+              borderRadius: 8,
+              marginBottom: 10
+            }}
+          >
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} style={{ fontSize: 14 }}>
+          <div style={{ marginBottom: 10 }}>
+            <label style={{ display: "block", marginBottom: 4 }}>
+              Email
+            </label>
+            <input
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1"
+              }}
+              placeholder="admin@example.com"
+            />
+          </div>
+          <div style={{ marginBottom: 14 }}>
+            <label style={{ display: "block", marginBottom: 4 }}>
+              Password
+            </label>
+            <input
+              type="password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: 8,
+                border: "1px solid #cbd5e1"
+              }}
+              placeholder="••••••••"
+            />
+          </div>
+          <button
+            type="submit"
+            style={{
+              width: "100%",
+              padding: "10px 12px",
+              borderRadius: 999,
+              border: "none",
+              background: "#0f766e",
+              color: "#ffffff",
+              fontWeight: 600,
+              cursor: "pointer"
+            }}
+          >
+            Sign in
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+export default function AdminDashboard() {
+  return (
+    <div>
+      <h1 style={{ fontSize: 22, fontWeight: 700, marginBottom: 4 }}>
+        Dashboard
+      </h1>
+      <p style={{ fontSize: 13, color: "#64748b", marginBottom: 16 }}>
+        Overview of your Comfort Mate Hub agency activity.
+      </p>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))",
+          gap: 12
+        }}
+      >
+        {[
+          { label: "Active clients", value: "24" },
+          { label: "Active caregivers", value: "16" },
+          { label: "Hours this week", value: "312" },
+          { label: "Unpaid invoices", value: "$1,240" }
+        ].map((card) => (
+          <div
+            key={card.label}
+            style={{
+              background: "#ffffff",
+              borderRadius: 12,
+              padding: 12,
+              boxShadow: "0 8px 20px rgba(15,23,42,0.06)"
+            }}
+          >
+            <div style={{ fontSize: 11, color: "#64748b" }}>
+              {card.label}
+            </div>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>
+              {card.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import api from "../../api";
+
+export default function AdminClientsList() {
+  const [clients, setClients] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const navigate = useNavigate();
+
+  async function loadClients() {
+    setError("");
+    try {
+      const { data } = await api.get("/admin/clients");
+      setClients(data);
+    } catch (e) {
+      setError("Failed to load clients");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadClients();
+  }, []);
+
+  async function handleDelete(id) {
+    if (!window.confirm("Delete this client?")) return;
+    try {
+      await api.delete(`/admin/clients/${id}`);
+      setClients((prev) => prev.filter((c) => c.id !== id));
+    } catch {
+      alert("Failed to delete client");
+    }
+  }
+
+  if (loading) return <div>Loading clients...</div>;
+
+  return (
+    <div>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          marginBottom: 12
+        }}
+      >
+        <div>
+          <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+            Clients
+          </h1>
+          <p style={{ fontSize: 12, color: "#64748b" }}>
+            Manage your non-medical home care clients.
+          </p>
+        </div>
+        <button
+          onClick={() => navigate("/admin/clients/new")}
+          style={{
+            background: "#0f766e",
+            color: "#fff",
+            borderRadius: 999,
+            padding: "6px 12px",
+            border: "none",
+            fontSize: 13,
+            cursor: "pointer",
+            alignSelf: "center"
+          }}
+        >
+          + Add client
+        </button>
+      </div>
+
+      {error && (
+        <div
+          style={{
+            background: "#fee2e2",
+            border: "1px solid #fecaca",
+            color: "#b91c1c",
+            fontSize: 12,
+            padding: "6px 10px",
+            borderRadius: 8,
+            marginBottom: 10
+          }}
+        >
+          {error}
+        </div>
+      )}
+
+      {clients.length === 0 ? (
+        <div style={{ fontSize: 13, color: "#64748b" }}>No clients yet.</div>
+      ) : (
+        <div
+          style={{
+            background: "#ffffff",
+            borderRadius: 12,
+            boxShadow: "0 8px 20px rgba(15,23,42,0.06)",
+            overflowX: "auto"
+          }}
+        >
+          <table style={{ width: "100%", fontSize: 13 }}>
+            <thead>
+              <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                <th style={{ padding: "8px 10px", fontSize: 11 }}>ID</th>
+                <th style={{ padding: "8px 10px", fontSize: 11 }}>Phone</th>
+                <th style={{ padding: "8px 10px", fontSize: 11 }}>Status</th>
+                <th style={{ padding: "8px 10px", fontSize: 11 }}>
+                  Emergency contact
+                </th>
+                <th style={{ padding: "8px 10px", fontSize: 11 }}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {clients.map((c) => (
+                <tr key={c.id} style={{ borderTop: "1px solid #e2e8f0" }}>
+                  <td style={{ padding: "8px 10px", fontSize: 11, color: "#64748b" }}>
+                    #{c.id}
+                  </td>
+                  <td style={{ padding: "8px 10px" }}>{c.phone || "-"}</td>
+                  <td style={{ padding: "8px 10px" }}>{c.status || "-"}</td>
+                  <td style={{ padding: "8px 10px", fontSize: 12 }}>
+                    <div>{c.emergency_contact_name || "-"}</div>
+                    <div style={{ color: "#64748b" }}>
+                      {c.emergency_contact_phone || ""}
+                    </div>
+                  </td>
+                  <td
+                    style={{
+                      padding: "8px 10px",
+                      textAlign: "right",
+                      fontSize: 12
+                    }}
+                  >
+                    <button
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        color: "#0f766e",
+                        marginRight: 8,
+                        cursor: "pointer"
+                      }}
+                      onClick={() =>
+                        navigate(`/admin/clients/${c.id}`)
+                      }
+                    >
+                      Edit
+                    </button>
+                    <button
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        color: "#dc2626",
+                        cursor: "pointer"
+                      }}
+                      onClick={() => handleDelete(c.id)}
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+import { useEffect, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import api from "../../api";
+
+export default function AdminClientForm() {
+  const { id } = useParams();
+  const isEdit = Boolean(id);
+  const navigate = useNavigate();
+
+  const [form, setForm] = useState({
+    phone: "",
+    address: "",
+    status: "Active",
+    emergency_contact_name: "",
+    emergency_contact_phone: ""
+  });
+
+  const [loading, setLoading] = useState(isEdit);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    async function loadClient() {
+      if (!isEdit) return;
+      try {
+        const { data } = await api.get(`/admin/clients/${id}`);
+        setForm({
+          phone: data.phone || "",
+          address: data.address || "",
+          status: data.status || "Active",
+          emergency_contact_name: data.emergency_contact_name || "",
+          emergency_contact_phone: data.emergency_contact_phone || ""
+        });
+      } catch {
+        setError("Failed to load client");
+      } finally {
+        setLoading(false);
+      }
+    }
+    loadClient();
+  }, [id, isEdit]);
+
+  function updateField(field, value) {
+    setForm((prev) => ({ ...prev, [field]: value }));
+  }
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      if (isEdit) {
+        await api.put(`/admin/clients/${id}`, form);
+      } else {
+        await api.post("/admin/clients", form);
+      }
+      navigate("/admin/clients");
+    } catch {
+      setError("Failed to save client");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading) return <div>Loading client...</div>;
+
+  return (
+    <div style={{ maxWidth: 600 }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          marginBottom: 12
+        }}
+      >
+        <div>
+          <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+            {isEdit ? "Edit client" : "Add client"}
+          </h1>
+          <p style={{ fontSize: 12, color: "#64748b" }}>
+            Basic information for a non-medical home care client.
+          </p>
+        </div>
+      </div>
+
+      {error && (
+        <div
+          style={{
+            background: "#fee2e2",
+            border: "1px solid #fecaca",
+            color: "#b91c1c",
+            fontSize: 12,
+            padding: "6px 10px",
+            borderRadius: 8,
+            marginBottom: 10
+          }}
+        >
+          {error}
+        </div>
+      )}
+
+      <form
+        onSubmit={handleSubmit}
+        style={{
+          background: "#ffffff",
+          padding: 16,
+          borderRadius: 12,
+          boxShadow: "0 8px 20px rgba(15,23,42,0.06)",
+          fontSize: 14
+        }}
+      >
+        <div style={{ marginBottom: 10 }}>
+          <label style={{ display: "block", marginBottom: 4 }}>Phone</label>
+          <input
+            type="text"
+            value={form.phone}
+            onChange={(e) => updateField("phone", e.target.value)}
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1"
+            }}
+          />
+        </div>
+        <div style={{ marginBottom: 10 }}>
+          <label style={{ display: "block", marginBottom: 4 }}>Address</label>
+          <textarea
+            value={form.address}
+            onChange={(e) => updateField("address", e.target.value)}
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1",
+              minHeight: 60
+            }}
+          />
+        </div>
+        <div style={{ marginBottom: 10 }}>
+          <label style={{ display: "block", marginBottom: 4 }}>Status</label>
+          <select
+            value={form.status}
+            onChange={(e) => updateField("status", e.target.value)}
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1"
+            }}
+          >
+            <option>Active</option>
+            <option>On Hold</option>
+            <option>Discharged</option>
+          </select>
+        </div>
+        <div style={{ marginBottom: 10 }}>
+          <label style={{ display: "block", marginBottom: 4 }}>
+            Emergency contact name
+          </label>
+          <input
+            type="text"
+            value={form.emergency_contact_name}
+            onChange={(e) =>
+              updateField("emergency_contact_name", e.target.value)
+            }
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1"
+            }}
+          />
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <label style={{ display: "block", marginBottom: 4 }}>
+            Emergency contact phone
+          </label>
+          <input
+            type="text"
+            value={form.emergency_contact_phone}
+            onChange={(e) =>
+              updateField("emergency_contact_phone", e.target.value)
+            }
+            style={{
+              width: "100%",
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: "1px solid #cbd5e1"
+            }}
+          />
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "flex-end",
+            gap: 8,
+            marginTop: 10
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => navigate("/admin/clients")}
+            style={{
+              padding: "8px 14px",
+              borderRadius: 999,
+              border: "1px solid #cbd5e1",
+              background: "transparent",
+              cursor: "pointer"
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            style={{
+              padding: "8px 14px",
+              borderRadius: 999,
+              border: "none",
+              background: saving ? "#38bdf8" : "#0f766e",
+              color: "#ffffff",
+              cursor: "pointer"
+            }}
+          >
+            {saving ? "Saving..." : "Save client"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+export default function CaregiverDashboard() {
+  return (
+    <div style={{ padding: 24 }}>
+      <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+        Caregiver Dashboard
+      </h1>
+      <p style={{ fontSize: 13, color: "#64748b" }}>
+        Your upcoming shifts and visit notes will appear here.
+      </p>
+    </div>
+  );
+}
+export default function ClientDashboard() {
+  return (
+    <div style={{ padding: 24 }}>
+      <h1 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+        Client Dashboard
+      </h1>
+      <p style={{ fontSize: 13, color: "#64748b" }}>
+        Your upcoming visits and recent care summaries will appear here.
+      </p>
+    </div>
+  );
+}
+import { BrowserRouter, Routes, Route } from "react-router-dom";
+import Login from "./pages/Login";
+import ProtectedRoute from "./components/ProtectedRoute";
+import AdminLayout from "./components/AdminLayout";
+import AdminDashboard from "./pages/admin/AdminDashboard";
+import AdminClientsList from "./pages/admin/AdminClientsList";
+import AdminClientForm from "./pages/admin/AdminClientForm";
+import CaregiverDashboard from "./pages/caregiver/CaregiverDashboard";
+import ClientDashboard from "./pages/client/ClientDashboard";
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <Routes>
+        {/* Public */}
+        <Route path="/" element={<Login />} />
+
+        {/* Admin routes */}
+        <Route
+          path="/admin"
+          element={
+            <ProtectedRoute role="admin">
+              <AdminLayout />
+            </ProtectedRoute>
+          }
+        >
+          <Route index element={<AdminDashboard />} />
+          <Route path="clients" element={<AdminClientsList />} />
+          <Route path="clients/new" element={<AdminClientForm />} />
+          <Route path="clients/:id" element={<AdminClientForm />} />
+        </Route>
+
+        {/* Caregiver */}
+        <Route
+          path="/caregiver"
+          element={
+            <ProtectedRoute role="caregiver">
+              <CaregiverDashboard />
+            </ProtectedRoute>
+          }
+        />
+
+        {/* Client */}
+        <Route
+          path="/client"
+          element={
+            <ProtectedRoute role="client">
+              <ClientDashboard />
+            </ProtectedRoute>
+          }
+        />
+      </Routes>
+    </BrowserRouter>
+  );
+}
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App";
+import "./index.css";
+import { AuthProvider } from "./context/AuthContext";
+
+ReactDOM.createRoot(document.getElementById("root")).render(
+  <React.StrictMode>
+    <AuthProvider>
+      <App />
+    </AuthProvider>
+  </React.StrictMode>
+);
+cd server
+npm install
+# create a database & run schema.sql in it
+# copy .env.example to .env and fill DATABASE_URL + JWT_SECRET
+
+npm run dev   # or: npm start
+cd ../client
+npm install
+npm run dev
+curl -X POST http://localhost:5000/register \
+  -H "Content-Type: application/json" \
+  -d '{
+    "first_name":"Admin",
+    "last_name":"User",
+    "email":"admin@example.com",
+    "password":"password123",
+    "role":"admin"
+  }'
+
